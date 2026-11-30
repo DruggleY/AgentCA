@@ -1,0 +1,27 @@
+#cloud-config
+# 新服务器开机即信任 agentca 证书。
+# 把 --server 换成签发服务的 HTTPS 地址，按需修改用户名和分组。
+# --ca-fingerprint 取 `agentca ca-pubkey --fingerprint`；--register-token 取
+# `agentca servers --token`。只想配 CA、不登记清单时删掉 register-token 行。
+# 主机名取自实例的 hostname；也可以把 --name 写死。
+
+write_files:
+  - path: /root/agentca-server-setup.sh
+    permissions: "0700"
+    # 把 server-setup.sh 的完整内容粘贴到这里，或改用下方 runcmd 里的下载方式
+    content: |
+      #!/usr/bin/env bash
+      echo "请粘贴 server-setup.sh 内容" >&2; exit 1
+
+runcmd:
+  # 方式一：使用上面写入的脚本
+  - >-
+    bash /root/agentca-server-setup.sh
+    --server https://cca.example.com
+    --ca-fingerprint "SHA256:替换为 agentca ca-pubkey --fingerprint 的输出"
+    --register-token "替换为 agentca servers --token 的输出"
+    --user deploy --create-user
+    --group web --group prod
+  # 方式二：从你自己的内网地址下载脚本（替换 URL）
+  # - curl -fsSL https://intranet.example.com/agentca/server-setup.sh -o /root/agentca-server-setup.sh
+  # - bash /root/agentca-server-setup.sh --server https://cca.example.com --user deploy --create-user --group web

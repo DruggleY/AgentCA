@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile
+        run: python -m py_compile agentca.py agent-cert
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: CLI smoke
+        run: |
+          python agentca.py --help
+          python agent-cert --help
+
+      - name: Windows launcher
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\agent-cert.cmd --help
+
+      - name: Shell syntax
+        if: runner.os == 'Linux'
+        run: bash -n server-setup.sh
+
+  client-legacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+      - name: Client syntax and CLI
+        run: |
+          python -m py_compile agent-cert
+          python agent-cert --help
+

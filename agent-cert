@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""
+agent-cert —— Agent 侧的证书申请工具（只依赖 Python 3.8+ 标准库和 ssh-keygen）。
+
+  agent-cert request --session S --host web-01 [--group web] [--ttl 2h] [--reason "..."]
+  agent-cert ssh     --session S -- deploy@web-01 uptime      # 用证书执行 ssh
+  agent-cert config  --session S                              # 打印 ssh_config 路径，供 scp/rsync/sftp 使用
+  agent-cert servers                                         # 查看服务端服务器清单（不含 IP）
+  agent-cert status  [--session S]                            # 查看本地证书
+  agent-cert clean                                            # 删除已过期的本地密钥和证书
+
+环境变量:
+  AGENT_CERT_SERVER   签发服务地址，默认 http://127.0.0.1:8740
+  AGENT_CERT_TOKEN    签发服务 API 令牌（如服务端配置了 api_token）
+  AGENT_CERT_GRANT    预授权令牌（有则在范围内自动签发，无需等人工审批）
+  AGENT_CERT_SESSION  默认 session 名
+  AGENT_CERT_DIR      本地密钥目录，默认 ~/.agent-cert
+  AGENT_CERT_CACERT   签发服务使用自签 TLS 证书时，指定其 CA 文件
+  AGENT_CERT_HOST_CA  可选：固定主机证书 CA 公钥（文件或公钥内容）；
+                      不设置则使用签发服务返回的 CA 公钥
+
+私钥只在本机生成、只保存在本机，从不发送给签发服务。
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.2.0"
+SERVER = os.environ.get("AGENT_CERT_SERVER", "http://127.0.0.1:8740").rstrip("/")
+API_TOKEN = os.environ.get("AGENT_CERT_TOKEN", "")
+BASE_DIR = Path(os.environ.get("AGENT_CERT_DIR", Path.home() / ".agent-cert")).expanduser()
+SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$")
+USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
+MARKER = ".agent-cert-session"
+
+
+def die(msg, code=1):
+    print("agent-cert: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http(method, path, body=None):
+    parts = urllib.parse.urlsplit(SERVER)
+    if parts.scheme == "http" and parts.hostname not in ("127.0.0.1", "::1", "localhost"):
+        die("远程签发服务必须使用 https://；拒绝在明文 HTTP 上发送 API 令牌")
+    url = SERVER + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    if API_TOKEN:
+        req.add_header("Authorization", "Bearer " + API_TOKEN)
+    handlers = [_NoRedirect()]
+    if url.startswith("https://"):
+        ctx = ssl.create_default_context(cafile=os.environ.get("AGENT_CERT_CACERT") or None)
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=30) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {"error": str(e)}
+    except urllib.error.URLError as e:
+        die("无法连接签发服务 {}: {}".format(SERVER, e.reason))
+
+
+def session_dir(session):
+    if not session:
+        die("需要 --session（或设置 AGENT_CERT_SESSION）")
+    if not SESSION_RE.fullmatch(session):
+        die("session 名不合法（字母数字开头，可含 . _ : @ -，最长 64）")
+    if os.name == "nt":
+        if ":" in session:
+            die("Windows 上 session 名不能包含 ':'")
+        if session.split(".")[0].upper() in {
+                "CON", "PRN", "AUX", "NUL",
+                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}:
+            die("Windows 保留名不能用作 session")
+    return BASE_DIR / session
+
+
+def fmt_time(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-"
+
+
+def valid_ca_pubkey(value):
+    return bool(value) and "\n" not in value and bool(re.match(r"^(ssh-|ecdsa-|sk-)", value))
+
+
+def host_ca_from_env():
+    value = os.environ.get("AGENT_CERT_HOST_CA", "").strip()
+    if not value:
+        return ""
+    p = Path(value).expanduser()
+    if p.is_file():
+        try:
+            value = p.read_text().strip()
+        except OSError as e:
+            die("读取 AGENT_CERT_HOST_CA 失败: {}".format(e))
+    if not valid_ca_pubkey(value):
+        die("AGENT_CERT_HOST_CA 必须是主机证书 CA 公钥（文件或内容）")
+    return value
+
+
+def cmd_request(a):
+    if not a.user:
+        die("request 需要 --user（登录的 Unix 用户）")
+    if not USER_RE.fullmatch(a.user):
+        die("登录用户不合法")
+    env_host_ca = host_ca_from_env()
+    d = session_dir(a.session)
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(BASE_DIR, 0o700)
+    os.chmod(d, 0o700)
+    marker = d / MARKER
+    marker.touch()
+    os.chmod(marker, 0o600)
+
+    key = d / "id_ed25519"
+    pub = Path(str(key) + ".pub")
+    cert = Path(str(key) + "-cert.pub")
+    meta_path = d / "meta.json"
+
+    # 旧版本或上次中断可能留下“meta 说有证、文件却没有”的状态，先清掉。
+    if meta_path.exists():
+        try:
+            old_meta = json.loads(meta_path.read_text())
+        except (ValueError, OSError):
+            old_meta = None
+        if not isinstance(old_meta, dict) or not key.exists() or not cert.exists():
+            meta_path.unlink(missing_ok=True)
+
+    # 顺手清理一小时前中断留下的临时文件；不要碰并发请求刚生成的文件。
+    now = time.time()
+    for f in list(d.glob("id_ed25519.tmp-*")) + list(d.glob("meta.json.tmp-*")):
+        try:
+            if now - f.stat().st_mtime > 3600:
+                f.unlink()
+        except OSError:
+            pass
+
+    # 新密钥先写临时文件；批准后才替换。失败/被拒/超时都保留旧证书。
+    nonce = "{}-{}".format(os.getpid(), time.time_ns())
+    tmp_key = d / ("id_ed25519.tmp-" + nonce)
+    tmp_pub = Path(str(tmp_key) + ".pub")
+    tmp_cert = Path(str(tmp_key) + "-cert.pub")
+    tmp_meta = d / ("meta.json.tmp-" + nonce)
+    for f in (tmp_key, tmp_pub, tmp_cert, tmp_meta):
+        try:
+            f.unlink()
+        except FileNotFoundError:
+            pass
+
+    replaced_key = replaced_cert = False
+    try:
+        try:
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C",
+                            "agent-cert:" + a.session, "-f", str(tmp_key)],
+                           check=True, capture_output=True, text=True)
+        except FileNotFoundError:
+            die("未找到 ssh-keygen，请先安装 OpenSSH 客户端")
+        except subprocess.CalledProcessError as e:
+            die("生成临时密钥失败: " + (e.stderr or "").strip())
+        pubkey = tmp_pub.read_text().strip()
+
+        body = {
+            "session": a.session,
+            "user": a.user,
+            "hosts": a.host or [],
+            "groups": a.group or [],
+            "ttl": a.ttl or "",
+            "reason": a.reason or "",
+            "pubkey": pubkey,
+        }
+        grant = a.grant_token or os.environ.get("AGENT_CERT_GRANT", "")
+        if grant:
+            body["grant_token"] = grant
+        code, resp = http("POST", "/v1/requests", body)
+        if code != 201:
+            die("申请被拒绝（HTTP {}）: {}".format(code, resp.get("error", resp)))
+
+        rid = resp["request_id"]
+        print("已提交申请 #{}：{}，有效期 {} 秒".format(resp["serial"], ", ".join(resp["principals"]), resp["ttl"]),
+              file=sys.stderr)
+        if resp.get("note"):
+            print("说明: " + resp["note"] + "，已转为人工审批", file=sys.stderr)
+
+        deadline = time.time() + a.wait
+        announced = False
+        while resp["status"] == "pending":
+            if not announced:
+                print("等待管理员审批…", file=sys.stderr)
+                announced = True
+            if time.time() > deadline:
+                die("等待审批超时（申请 #{} 仍待审批，可稍后重新申请）".format(resp["serial"]), 3)
+            time.sleep(3)
+            code, resp = http("GET", "/v1/requests/" + rid)
+            if code != 200:
+                die("查询申请状态失败（HTTP {}）: {}".format(code, resp.get("error", resp)))
+
+        if resp["status"] == "expired":
+            die("申请 #{} 已过期，请重新申请".format(resp["serial"]), 3)
+        if resp["status"] == "denied":
+            die("申请 #{} 被拒绝{}".format(resp["serial"],
+                "：" + resp["deny_reason"] if resp.get("deny_reason") else ""), 4)
+        if resp["status"] != "approved":
+            die("申请 #{} 状态为 {}".format(resp["serial"], resp["status"]), 4)
+
+        host_ca = env_host_ca or str(resp.get("ca_pubkey", "")).strip()
+        if host_ca and not valid_ca_pubkey(host_ca):
+            die("签发服务返回的 CA 公钥不合法")
+
+        tmp_cert.write_text(resp["cert"] + "\n")
+        meta = {
+            "session": a.session,
+            "serial": resp["serial"],
+            "key_id": resp["key_id"],
+            "principals": resp["principals"],
+            "valid_before": resp["valid_before"],
+            "approved_by": resp.get("approved_by"),
+            "user": a.user,
+        }
+        tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+
+        try:
+            os.replace(tmp_key, key)
+            replaced_key = True
+            os.replace(tmp_pub, pub)
+            os.replace(tmp_cert, cert)
+            replaced_cert = True
+            os.replace(tmp_meta, meta_path)
+        except OSError as e:
+            if replaced_key or replaced_cert:
+                # 新文件已经覆盖了旧的；宁可让 status 显示“没有证”，也不要显示假的有效。
+                for f in (meta_path, d / "ssh_config"):
+                    try:
+                        f.unlink()
+                    except FileNotFoundError:
+                        pass
+            die("更新本地证书失败: {}".format(e))
+
+        write_ssh_config(d, key, a.user, host_ca)
+
+        approved_by = str(resp.get("approved_by", ""))
+        method = ("预授权自动签发" if approved_by.startswith("grant")
+                  else "手机审批" if approved_by == "phone" else "人工批准")
+        print("已获得证书 #{}（{}），有效至 {}".format(
+            resp["serial"], method, fmt_time(resp["valid_before"])), file=sys.stderr)
+        print("可登录的目标: " + ", ".join(resp["principals"]), file=sys.stderr)
+        user = (a.user + "@") if a.user else ""
+        print("\n使用方式:", file=sys.stderr)
+        print("  agent-cert ssh --session {} -- {}<服务器地址> <命令>".format(a.session, user), file=sys.stderr)
+        print("  或: ssh -F {} {}<服务器地址>".format(d / "ssh_config", user), file=sys.stderr)
+        # stdout 只输出私钥路径，方便脚本使用：ssh -i "$(agent-cert request ...)" ...
+        print(str(key))
+    finally:
+        for f in (tmp_key, tmp_pub, tmp_cert, tmp_meta):
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def ssh_conf_quote(p):
+    return '"' + str(p).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def write_ssh_config(d, key, user, host_ca=""):
+    lines = [
+        "# 由 agent-cert 生成，仅用于本 session",
+        "Host *",
+        "    IdentityFile {}".format(ssh_conf_quote(key)),
+        "    CertificateFile {}".format(ssh_conf_quote(Path(str(key) + "-cert.pub"))),
+        "    IdentitiesOnly yes",
+        "    IdentityAgent none",
+        "    PasswordAuthentication no",
+        "    KbdInteractiveAuthentication no",
+    ]
+    if host_ca:
+        known = d / "known_hosts"
+        known_files = [ssh_conf_quote(known)]
+        user_known = Path.home() / ".ssh" / "known_hosts"
+        if user_known.exists():
+            known_files.append(ssh_conf_quote(user_known))
+        lines += [
+            "    UserKnownHostsFile {}".format(" ".join(known_files)),
+            "    StrictHostKeyChecking yes",
+            "    UpdateHostKeys no",
+        ]
+    if user:
+        lines.append("    User {}".format(user))
+    # 只引入专用别名文件，避免把 ~/.ssh/config 里的永久密钥也带给 session。
+    # 该文件只应包含 HostName/Port/User 等连接信息。
+    user_cfg = Path.home() / ".ssh" / "agentca_config"
+    if user_cfg.exists():
+        lines.append("Include {}".format(ssh_conf_quote(user_cfg)))
+    (d / "ssh_config").write_text("\n".join(lines) + "\n")
+    if host_ca:
+        (d / "known_hosts").write_text("@cert-authority * {}\n".format(host_ca))
+        os.chmod(d / "known_hosts", 0o600)
+
+
+def load_meta(session):
+    d = session_dir(session)
+    m = d / "meta.json"
+    if not m.exists():
+        die("session {} 还没有证书，请先运行 agent-cert request".format(session))
+    try:
+        meta = json.loads(m.read_text())
+    except (ValueError, OSError) as e:
+        die("session {} 的 meta.json 损坏: {}".format(session, e))
+    if not isinstance(meta, dict):
+        die("session {} 的 meta.json 格式不正确".format(session))
+    return d, meta
+
+
+def local_cert_ready(d):
+    return (d / "id_ed25519").exists() and (d / "id_ed25519-cert.pub").exists()
+
+
+def cmd_ssh(a):
+    if not a.session:
+        a.session = unique_session()
+    if not a.session:
+        die("需要 --session（当前没有唯一 session）")
+    d, meta = load_meta(a.session)
+    if not local_cert_ready(d):
+        die("session {} 的本地密钥或证书不存在，请重新申请".format(a.session))
+    valid_before = meta.get("valid_before", 0)
+    if valid_before < time.time():
+        die("session {} 的证书已于 {} 过期，请重新申请".format(a.session, fmt_time(valid_before)), 5)
+    args = list(a.args)
+    if args and args[0] == "--":
+        args = args[1:]
+    if not args:
+        die("用法: agent-cert ssh --session S -- user@host [命令]")
+    argv = ["ssh", "-F", str(d / "ssh_config")] + args
+    if os.name == "nt":
+        # Windows 的 os.exec* 不会像 POSIX 那样替换进程，ssh 的退出码和输出会丢。
+        try:
+            rc = subprocess.run(argv).returncode
+        except FileNotFoundError:
+            die("未找到 ssh")
+        except KeyboardInterrupt:
+            sys.exit(130)
+        except OSError as e:
+            die("无法执行 ssh: {}".format(e))
+        sys.exit(rc)
+    try:
+        os.execvp("ssh", argv)
+    except FileNotFoundError:
+        die("未找到 ssh")
+
+
+def unique_session():
+    if not BASE_DIR.exists():
+        return None
+    sessions = [p.name for p in BASE_DIR.glob("*")
+                if p.is_dir() and (p / "meta.json").exists()
+                and SESSION_RE.fullmatch(p.name)]
+    return sessions[0] if len(sessions) == 1 else None
+
+
+def cmd_config(a):
+    if not a.session:
+        a.session = unique_session()
+    if not a.session:
+        die("需要 --session（当前没有唯一 session）")
+    d, meta = load_meta(a.session)
+    if not local_cert_ready(d):
+        die("session {} 的本地密钥或证书不存在，请重新申请".format(a.session))
+    valid_before = meta.get("valid_before", 0)
+    if valid_before < time.time():
+        die("session {} 的证书已于 {} 过期，请重新申请".format(
+            a.session, fmt_time(valid_before)), 5)
+    path = (d / "ssh_config").resolve()
+    if not path.exists():
+        die("session {} 的 ssh_config 不存在，请重新申请".format(a.session))
+    print(path)
+
+
+def cmd_servers(a):
+    code, resp = http("GET", "/v1/servers")
+    if code != 200:
+        die("查询服务器清单失败（HTTP {}）: {}".format(code, resp.get("error", resp)))
+    servers = resp.get("servers") or []
+    if a.json:
+        print(json.dumps({"servers": servers}, ensure_ascii=False))
+        return
+    if not servers:
+        print("服务端还没有登记服务器。")
+        return
+    print("name                      groups                users                 last_seen")
+    for r in servers:
+        print("{:24}  {:20}  {:20}  {:19}".format(
+            str(r.get("name", ""))[:24],
+            ",".join(r.get("groups") or [])[:20],
+            ",".join(r.get("users") or [])[:20],
+            fmt_time(r.get("last_seen", 0))))
+
+
+def cmd_status(a):
+    sessions = [a.session] if a.session else sorted(
+        p.name for p in BASE_DIR.glob("*")
+        if (p / "meta.json").exists() and SESSION_RE.fullmatch(p.name))
+    if not sessions:
+        print("本地没有证书。")
+        return
+    now = time.time()
+    for s in sessions:
+        d, meta = load_meta(s)
+        if not local_cert_ready(d):
+            print("{}  #{}  [本地文件缺失]  请重新申请".format(s, meta.get("serial", "?")))
+            continue
+        valid_before = meta.get("valid_before", 0)
+        state = "有效" if valid_before > now else "已过期"
+        print("{}  #{}  [{}]  到期 {}  目标: {}".format(
+            s, meta.get("serial", "?"), state, fmt_time(valid_before),
+            ", ".join(meta.get("principals", []))))
+        if a.verbose:
+            subprocess.run(["ssh-keygen", "-L", "-f", str(d / "id_ed25519-cert.pub")])
+
+
+def cmd_clean(a):
+    now, n = time.time(), 0
+    if not BASE_DIR.exists():
+        print("清理完成，删除 0 个 session 目录。")
+        return
+    for p in BASE_DIR.glob("*"):
+        if p.is_symlink() or not p.is_dir() or not SESSION_RE.fullmatch(p.name):
+            continue
+        marker = p / MARKER
+        m = p / "meta.json"
+        key = p / "id_ed25519"
+        cert = p / "id_ed25519-cert.pub"
+
+        # 只处理 agent-cert 自己创建的目录；AGENT_CERT_DIR 指错时不碰无关目录。
+        if not marker.exists() and not m.exists():
+            continue
+
+        # 刚创建或正在等待审批，先不动。
+        try:
+            if marker.exists() and now - marker.stat().st_mtime < 3600:
+                continue
+        except OSError:
+            continue
+
+        if m.exists():
+            try:
+                meta = json.loads(m.read_text())
+            except (ValueError, OSError):
+                meta = None
+            if (isinstance(meta, dict) and meta.get("valid_before", 0) > now
+                    and key.exists() and cert.exists()):
+                continue
+        shutil.rmtree(p)
+        n += 1
+        print("已删除 " + p.name)
+    print("清理完成，删除 {} 个 session 目录。".format(n))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="agent-cert", description="向 agentca 申请短期 SSH 证书")
+    p.add_argument("--version", action="version", version=VERSION)
+    sub = p.add_subparsers(dest="cmd")
+    sub.required = True
+    default_session = os.environ.get("AGENT_CERT_SESSION")
+
+    s = sub.add_parser("request", help="申请证书")
+    s.add_argument("--session", default=default_session)
+    s.add_argument("--host", action="append", help="目标主机名，可多次指定")
+    s.add_argument("--group", action="append", help="目标分组，可多次指定")
+    s.add_argument("--ttl", default=None, help="有效期，如 30m、2h（默认由服务端决定，通常 2h；有预授权时不超过其上限）")
+    s.add_argument("--reason", help="申请理由，会显示给审批人")
+    s.add_argument("--user", help="必填：登录用的 Unix 用户名，绑定证书 principal 并写入 ssh_config")
+    s.add_argument("--grant-token", help="预授权令牌（也可用环境变量 AGENT_CERT_GRANT）")
+    s.add_argument("--wait", type=int, default=900, help="最长等待审批秒数（默认 900）")
+    s.set_defaults(fn=cmd_request)
+
+    s = sub.add_parser("ssh", help="使用本 session 的证书执行 ssh")
+    s.add_argument("--session", default=default_session)
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_ssh)
+
+    s = sub.add_parser("config", help="打印本 session 的 ssh_config 路径（scp/rsync/sftp 用）")
+    s.add_argument("--session", default=default_session)
+    s.set_defaults(fn=cmd_config)
+
+    s = sub.add_parser("servers", help="列出服务端服务器清单（不含 IP）")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_servers)
+
+    s = sub.add_parser("status", help="查看本地证书")
+    s.add_argument("--session", default=None)
+    s.add_argument("-v", "--verbose", action="store_true")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("clean", help="删除已过期的本地密钥和证书")
+    s.set_defaults(fn=cmd_clean)
+
+    a = p.parse_args()
+    if a.cmd == "request" and not (a.host or a.group):
+        die("至少需要一个 --host 或 --group")
+    if a.cmd == "request" and not a.session and a.host and len(a.host) == 1:
+        a.session = a.host[0]
+    if getattr(a, "session", None) is None and a.cmd == "request":
+        die("需要 --session（或设置 AGENT_CERT_SESSION）")
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

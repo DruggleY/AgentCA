@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*.bak
+*.bak-*
+.DS_Store
+Thumbs.db
+
+# Local agent state and test credentials
+.agent-cert/
+.omp/
+.client.env
+.smoke-*/
+**/register-agentca*.sh
+
+# Signer state must never be committed
+config.toml
+ledger.db*
+audit.log
+ca
+ca.pub
+*.krl
+*-cert.pub
+id_ed25519*

@@ -1,0 +1,9 @@
+* text=auto
+
+*.py text eol=lf
+*.sh text eol=lf
+agent-cert text eol=lf
+*.cmd text eol=crlf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
