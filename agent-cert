@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 SERVER = os.environ.get("AGENT_CERT_SERVER", "http://127.0.0.1:8740").rstrip("/")
 API_TOKEN = os.environ.get("AGENT_CERT_TOKEN", "")
 BASE_DIR = Path(os.environ.get("AGENT_CERT_DIR", Path.home() / ".agent-cert")).expanduser()

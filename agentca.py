@@ -55,7 +55,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 HOME = Path(os.environ.get("AGENTCA_HOME", Path.home() / ".agentca")).expanduser()
 CONFIG_PATH = HOME / "config.toml"
@@ -670,10 +670,12 @@ class Handler(BaseHTTPRequestHandler):
         conn = db()
         try:
             ensure_schema(conn)
-            active = conn.execute(
-                "SELECT COUNT(*) FROM client_tokens WHERE disabled=0").fetchone()[0]
+            # 一旦启用过 per-agent token，即使全部撤销也保持认证开启；
+            # 否则撤销最后一个 token 会重新打开未认证入口。
+            total_tokens = conn.execute(
+                "SELECT COUNT(*) FROM client_tokens").fetchone()[0]
             if not got:
-                return "local" if not tok and active == 0 else None
+                return "local" if not tok and total_tokens == 0 else None
             if not got.startswith("Bearer "):
                 return None
             raw = got[7:]
@@ -744,6 +746,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(413, {"error": "请求体为空或过大"})
             try:
                 data = json.loads(self.rfile.read(n))
+                if not isinstance(data, dict):
+                    raise ValueError
             except ValueError:
                 return self._send(400, {"error": "请求体必须是 JSON 对象"})
             conn = db()
@@ -752,23 +756,32 @@ class Handler(BaseHTTPRequestHandler):
                 name = _server_name(data.get("name"))
                 got = self.headers.get("Authorization", "")
                 shared = self.cfg.get("server_register_token") or ""
-                invite = None
+                allow_update = False
                 if shared and hmac.compare_digest(got.encode(), f"Bearer {shared}".encode()):
                     pass
                 elif got.startswith("Bearer "):
+                    conn.execute("BEGIN IMMEDIATE")
                     cur = conn.execute(
                         "UPDATE server_invites SET used=1 "
                         "WHERE token_hash=? AND name=? AND used=0 AND expires>?",
                         (hash_token(got[7:]), name, time.time()),
                     )
                     if cur.rowcount != 1:
+                        conn.execute("ROLLBACK")
                         return self._send(401, {"error": "注册令牌无效或已过期"})
+                    allow_update = True
                 else:
                     return self._send(401, {"error": "unauthorized"})
-                out = register_server(conn, self.cfg, data)
+                out = register_server(conn, self.cfg, data, allow_update=allow_update)
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
             except ValueError as e:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 return self._send(400, {"error": str(e)})
             except sqlite3.Error as e:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 sys.stderr.write(f"服务器登记失败: {e}\n")
                 return self._send(500, {"error": "服务器内部错误"})
             finally:
@@ -971,7 +984,8 @@ def _server_user(raw) -> str:
     return user
 
 
-def register_server(conn: sqlite3.Connection, cfg: dict, data: dict) -> dict:
+def register_server(conn: sqlite3.Connection, cfg: dict, data: dict,
+                    allow_update: bool = False) -> dict:
     if not isinstance(data, dict):
         raise ValueError("请求体必须是 JSON 对象")
     name = _server_name(data.get("name"))
@@ -992,12 +1006,17 @@ def register_server(conn: sqlite3.Connection, cfg: dict, data: dict) -> dict:
     groups = sorted(set(norm_groups))
     users = sorted(set(norm_users))
     now = time.time()
-    conn.execute(
-        "INSERT INTO servers (name, groups, users, created, last_seen, enabled) "
-        "VALUES (?, ?, ?, ?, ?, 1) "
+    if allow_update:
+        # A one-time invite is admin-issued and name-bound, so it may correct policy.
+        conflict = ("ON CONFLICT(name) DO UPDATE SET groups=excluded.groups, "
+                    "users=excluded.users, last_seen=excluded.last_seen, enabled=1")
+    else:
         # A shared registration token may refresh liveness, but must not silently
         # rewrite groups/users. An admin removes the row before re-registering.
-        "ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen",
+        conflict = "ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen"
+    conn.execute(
+        "INSERT INTO servers (name, groups, users, created, last_seen, enabled) "
+        "VALUES (?, ?, ?, ?, ?, 1) " + conflict,
         (name, json.dumps(groups), json.dumps(users), now, now),
     )
     row = conn.execute("SELECT name, groups, users, last_seen FROM servers WHERE name=?",
@@ -1036,7 +1055,7 @@ def make_setup_script(server: str, token: str, setup_text: str, ca_pub: str,
         "cat > \"$WORK\" <<'AGENTCA_SERVER_SETUP_EOF'\n"
         f"{body}"
         "AGENTCA_SERVER_SETUP_EOF\n"
-        "set -- --server \"$SERVER\" --ca-pubkey \"$CA_PUB\"\n"
+        "set -- --server \"$SERVER\" --ca-pubkey \"$CA_PUB\" \"$@\"\n"
         "if [[ -n \"$SERVER_NAME\" ]]; then set -- \"$@\" --name \"$SERVER_NAME\"; fi\n"
         "bash \"$WORK\" \"$@\"\n"
     )
@@ -1641,6 +1660,8 @@ def cmd_tokens(args) -> None:
         ensure_schema(conn)
         if args.create:
             name = args.create.strip().lower()
+            if name in ("legacy", "local"):
+                die(f"Agent 名称 {name} 是保留名")
             if not AGENT_RE.fullmatch(name):
                 die("Agent 名称不合法（小写字母数字开头，可含 . _ -，最长 64）")
             if conn.execute("SELECT 1 FROM client_tokens WHERE name=?", (name,)).fetchone():

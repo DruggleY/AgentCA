@@ -139,6 +139,19 @@ class TestServers(unittest.TestCase):
         self.assertEqual(out["groups"], ["web"])
         self.assertEqual(out["users"], ["deploy"])
 
+    def test_invite_can_update_existing_policy(self):
+        agentca.register_server(
+            self.conn, {},
+            {"name": "web-01", "groups": ["web"], "users": ["deploy"]},
+        )
+        out = agentca.register_server(
+            self.conn, {},
+            {"name": "web-01", "groups": ["prod"], "users": ["root"]},
+            allow_update=True,
+        )
+        self.assertEqual(out["groups"], ["prod"])
+        self.assertEqual(out["users"], ["root"])
+
     def test_rejects_ip_and_empty_users(self):
         with self.assertRaises(ValueError):
             agentca.register_server(
@@ -173,6 +186,7 @@ class TestSetupScript(unittest.TestCase):
             "https://cca.example.com", "tok", "echo ok\n", "ssh-ed25519 AAAATEST agentca", "web-1")
         self.assertIn("SERVER_NAME=web-1", script)
         self.assertIn("--name \"$SERVER_NAME\"", script)
+        self.assertIn('set -- --server "$SERVER" --ca-pubkey "$CA_PUB" "$@"', script)
         self.assertIn('bash "$WORK" "$@"', script)
 
     def test_rejects_missing_values(self):
