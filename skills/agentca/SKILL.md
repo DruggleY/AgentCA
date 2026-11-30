@@ -15,7 +15,7 @@ description: >
 ## 何时使用
 
 - 任务需要 SSH 登录服务器，且 `agent-cert` 在 PATH 中；或
-- 环境中有 `AGENT_CERT_SERVER` 和 `AGENT_CERT_TOKEN`；或
+- 环境中有 `AGENT_CERT_SERVER`，以及 `AGENT_CERT_TOKEN` 或 `~/.agent-cert/token`；或
 - 用户提到 agentca / agent-cert / 短期 SSH 证书 / 服务器登录。
 
 如果目标服务器不由 agentca 管理，不要使用本 skill。用户只给了主机名、没给登录
@@ -54,7 +54,8 @@ host key 校验而关闭 `StrictHostKeyChecking` 或删除 `known_hosts`。
    台账或审计日志。
 4. 不要使用其他 session 的证书，也不要把 `AGENT_CERT_DIR` 指到共享目录；保持默认
    `~/.agent-cert`。
-5. 不要把 `AGENT_CERT_TOKEN` 或 `AGENT_CERT_GRANT` 打印、写进日志或发给别人。
+5. 不要把 `AGENT_CERT_TOKEN` 或 `AGENT_CERT_GRANT` 打印、写进日志、skill、提示或发给别人。
+   需要免环境变量时，用默认的 `~/.agent-cert/token`（0600）；不要把 token 放进 skill。
 6. 申请被拒绝就停止，向用户报告拒绝理由。不要换 session 名、换主机或换用户重试。
 7. 不要关闭主机密钥校验（`StrictHostKeyChecking=no`、
    `UserKnownHostsFile=/dev/null`），也不要忽略 host key 警告。
@@ -72,7 +73,8 @@ host key 校验而关闭 `StrictHostKeyChecking` 或删除 `known_hosts`。
 | 变量 | 含义 |
 |---|---|
 | `AGENT_CERT_SERVER` | 签发服务地址，默认 `http://127.0.0.1:8740` |
-| `AGENT_CERT_TOKEN` | 签发服务 API 令牌 |
+| `AGENT_CERT_TOKEN` | 签发服务 API 令牌；设置后优先于 token 文件 |
+| `AGENT_CERT_TOKEN_FILE` | token 文件，默认 `~/.agent-cert/token`（0600） |
 | `AGENT_CERT_SESSION` | 默认 session 名 |
 | `AGENT_CERT_GRANT` | 可选的预授权令牌 |
 | `AGENT_CERT_DIR` | 本地状态目录，默认 `~/.agent-cert` |

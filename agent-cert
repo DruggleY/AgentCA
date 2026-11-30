@@ -11,7 +11,8 @@ agent-cert —— Agent 侧的证书申请工具（只依赖 Python 3.8+ 标准�
 
 环境变量:
   AGENT_CERT_SERVER   签发服务地址，默认 http://127.0.0.1:8740
-  AGENT_CERT_TOKEN    签发服务 API 令牌（每 Agent 独立创建）
+  AGENT_CERT_TOKEN    签发服务 API 令牌；设置后优先于 token 文件
+  AGENT_CERT_TOKEN_FILE  token 文件，默认 ~/.agent-cert/token（0600）
   AGENT_CERT_GRANT    预授权令牌（有则在范围内自动签发，无需等人工审批）
   AGENT_CERT_SESSION  默认 session 名
   AGENT_CERT_DIR      本地密钥目录，默认 ~/.agent-cert
@@ -37,8 +38,33 @@ from pathlib import Path
 
 VERSION = "0.3.1"
 SERVER = os.environ.get("AGENT_CERT_SERVER", "http://127.0.0.1:8740").rstrip("/")
-API_TOKEN = os.environ.get("AGENT_CERT_TOKEN", "")
 BASE_DIR = Path(os.environ.get("AGENT_CERT_DIR", Path.home() / ".agent-cert")).expanduser()
+TOKEN_FILE = Path(os.environ.get(
+    "AGENT_CERT_TOKEN_FILE", BASE_DIR / "token")).expanduser()
+
+
+def load_api_token():
+    token = os.environ.get("AGENT_CERT_TOKEN", "").strip()
+    if token:
+        return token
+    try:
+        token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        print("agent-cert: 读取 token 文件 {} 失败: {}".format(TOKEN_FILE, e),
+              file=sys.stderr)
+        sys.exit(1)
+    if token and os.name != "nt":
+        mode = TOKEN_FILE.stat().st_mode & 0o777
+        if mode & 0o077:
+            print("agent-cert: token 文件 {} 权限过宽，请执行 chmod 600 {}".format(
+                TOKEN_FILE, TOKEN_FILE), file=sys.stderr)
+            sys.exit(1)
+    return token
+
+
+API_TOKEN = load_api_token()
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
 MARKER = ".agent-cert-session"
