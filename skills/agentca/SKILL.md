@@ -77,7 +77,7 @@ host key 校验而关闭 `StrictHostKeyChecking` 或删除 `known_hosts`。
 | `AGENT_CERT_GRANT` | 可选的预授权令牌 |
 | `AGENT_CERT_DIR` | 本地状态目录，默认 `~/.agent-cert` |
 | `AGENT_CERT_CACERT` | 签发服务使用自签 TLS 证书时的 CA 文件 |
-| `AGENT_CERT_HOST_CA` | 可选：固定主机证书 CA 公钥（文件或内容）；不设置则用签发服务返回的 CA |
+| `AGENT_CERT_HOST_CA` | 可选：固定主机证书 CA 公钥（文件或内容）；不设置则用签发服务返回的 host CA |
 
 如果 `agent-cert` 不存在，或 `AGENT_CERT_SERVER` 未设置且默认地址连不上，先报告
 环境问题，不要扫描网络或尝试随机地址。

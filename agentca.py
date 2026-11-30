@@ -12,13 +12,16 @@ agentca —— 给 AI Agent 签发短期 SSH 证书的签发服务 + 管理命�
   agentca grants 列出有效的预授权
   agentca revoke-grant ID 作废预授权
   agentca servers 列出已登记的服务器(不含 IP)
-  agentca servers --script --out FILE 生成自带 server/token 的一键注册脚本
+  agentca servers --script --name NAME --out FILE 生成一次性服务器注册脚本
+  agentca servers --remove NAME 移除登记
+  agentca tokens --create/--revoke/--list 管理每个 Agent 的 API token
   agentca log 查看台账
   agentca revoke ...           吊销证书（session 同时吊销 grant/待审批并阻止新申请）
-agentca unblock-session S    解除该阻止
-agentca rebuild-krl          重建 KRL（恢复用）
-  agentca host-cert ...        签发服务器主机证书（用于客户端 known_hosts 信任）
-  agentca ca-pubkey            打印 CA 公钥（配置服务器时用）
+  agentca unblock-session S    解除该阻止
+  agentca rebuild-krl          重建 KRL（恢复用）
+  agentca host-cert ...        用独立主机 CA 签发 host certificate
+  agentca host-certs           查看/吊销主机证书
+  agentca ca-pubkey [--host]   打印用户/主机 CA 公钥
 
 只依赖 Python 3.11+ 标准库和 ssh-keygen。
 CA 私钥和数据库都在 AGENTCA_HOME（默认 ~/.agentca）下，请用一个 Agent 无法访问的
@@ -52,7 +55,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 HOME = Path(os.environ.get("AGENTCA_HOME", Path.home() / ".agentca")).expanduser()
 CONFIG_PATH = HOME / "config.toml"
@@ -60,9 +63,12 @@ DB_PATH = HOME / "ledger.db"
 AUDIT_PATH = HOME / "audit.log"
 CA_KEY = HOME / "ca"
 CA_PUB = HOME / "ca.pub"
+HOST_CA_KEY = HOME / "host_ca"
+HOST_CA_PUB = HOME / "host_ca.pub"
 
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$")
+AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
 NTFY_TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 NTFY_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{1,512}$")
@@ -78,6 +84,7 @@ ALLOWED_KEY_TYPES = {
 MAX_BODY = 16 * 1024
 MAX_PENDING = 50
 MAX_PENDING_PER_SESSION = 5
+MAX_PENDING_PER_AGENT = 5
 HOST_CERT_MAX_TTL = 365 * 86400
 
 DEFAULT_CONFIG = """\
@@ -368,6 +375,7 @@ CREATE TABLE IF NOT EXISTS requests (
     client_ip    TEXT,
     session      TEXT NOT NULL,
     user         TEXT,
+    agent        TEXT,
     reason       TEXT,
     principals   TEXT NOT NULL,                      -- JSON 列表
     ttl          INTEGER NOT NULL,
@@ -415,6 +423,32 @@ CREATE TABLE IF NOT EXISTS blocked_sessions (
     created     REAL NOT NULL,
     reason      TEXT
 );
+CREATE TABLE IF NOT EXISTS client_tokens (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT UNIQUE NOT NULL,
+    token_hash  TEXT UNIQUE NOT NULL,
+    created     REAL NOT NULL,
+    last_seen   REAL,
+    disabled    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS server_invites (
+    name        TEXT PRIMARY KEY,
+    token_hash  TEXT UNIQUE NOT NULL,
+    created     REAL NOT NULL,
+    expires     REAL NOT NULL,
+    used        INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS host_certs (
+    serial      INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    key_id      TEXT NOT NULL,
+    created     REAL NOT NULL,
+    valid_before REAL NOT NULL,
+    revoked     INTEGER NOT NULL DEFAULT 0,
+    cert        TEXT NOT NULL,
+    pubkey      TEXT
+);
 """
 
 
@@ -427,9 +461,14 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE requests ADD COLUMN approval_expires REAL")
     if "user" not in cols:
         conn.execute("ALTER TABLE requests ADD COLUMN user TEXT")
+    if "agent" not in cols:
+        conn.execute("ALTER TABLE requests ADD COLUMN agent TEXT")
     grant_cols = {r[1] for r in conn.execute("PRAGMA table_info(grants)")}
     if "user" not in grant_cols:
         conn.execute("ALTER TABLE grants ADD COLUMN user TEXT")
+    host_cols = {r[1] for r in conn.execute("PRAGMA table_info(host_certs)")}
+    if "pubkey" not in host_cols:
+        conn.execute("ALTER TABLE host_certs ADD COLUMN pubkey TEXT")
 
 
 def expire_stale(conn: sqlite3.Connection, cfg: dict) -> None:
@@ -493,7 +532,8 @@ def sign(conn: sqlite3.Connection, cfg: dict, row: sqlite3.Row, ttl: int, decide
     serial = row["id"]
     if not row["user"]:
         raise RuntimeError("旧申请缺少 Unix 用户，拒绝签发")
-    key_id = f"agent:{row['user']}:{row['session']}:#{serial}"
+    agent = row["agent"] or "unknown"
+    key_id = f"agent:{agent}:{row['user']}:{row['session']}:#{serial}"
     principals = json.loads(row["principals"])
     opts: list[str] = []
     for o in cfg["cert_options"]:
@@ -621,12 +661,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _authorized(self) -> bool:
-        tok = self.cfg.get("api_token") or ""
-        if not tok:
-            return True
+    def _auth_name(self) -> str | None:
+        """返回调用方名称：legacy / 客户端 token 名 / local；失败返回 None。"""
         got = self.headers.get("Authorization", "")
-        return hmac.compare_digest(got.encode(), f"Bearer {tok}".encode())
+        tok = self.cfg.get("api_token") or ""
+        if tok and hmac.compare_digest(got.encode(), f"Bearer {tok}".encode()):
+            return "legacy"
+        conn = db()
+        try:
+            ensure_schema(conn)
+            active = conn.execute(
+                "SELECT COUNT(*) FROM client_tokens WHERE disabled=0").fetchone()[0]
+            if not got:
+                return "local" if not tok and active == 0 else None
+            if not got.startswith("Bearer "):
+                return None
+            raw = got[7:]
+            row = conn.execute(
+                "SELECT name FROM client_tokens WHERE token_hash=? AND disabled=0",
+                (hash_token(raw),)).fetchone()
+            if not row:
+                return None
+            conn.execute("UPDATE client_tokens SET last_seen=? WHERE name=?",
+                         (time.time(), row["name"]))
+            return row["name"]
+        finally:
+            conn.close()
+
+    def _authorized(self) -> bool:
+        return self._auth_name() is not None
 
     def _register_authorized(self) -> bool:
         tok = self.cfg.get("server_register_token") or ""
@@ -673,8 +736,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/v1/servers/register":
-            if not self._register_authorized():
-                return self._send(401, {"error": "unauthorized"})
             try:
                 n = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -688,6 +749,22 @@ class Handler(BaseHTTPRequestHandler):
             conn = db()
             try:
                 ensure_schema(conn)
+                name = _server_name(data.get("name"))
+                got = self.headers.get("Authorization", "")
+                shared = self.cfg.get("server_register_token") or ""
+                invite = None
+                if shared and hmac.compare_digest(got.encode(), f"Bearer {shared}".encode()):
+                    pass
+                elif got.startswith("Bearer "):
+                    cur = conn.execute(
+                        "UPDATE server_invites SET used=1 "
+                        "WHERE token_hash=? AND name=? AND used=0 AND expires>?",
+                        (hash_token(got[7:]), name, time.time()),
+                    )
+                    if cur.rowcount != 1:
+                        return self._send(401, {"error": "注册令牌无效或已过期"})
+                else:
+                    return self._send(401, {"error": "unauthorized"})
                 out = register_server(conn, self.cfg, data)
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
@@ -699,7 +776,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, **out})
         if self.path != "/v1/requests":
             return self._send(404, {"error": "not found"})
-        if not self._authorized():
+        agent = self._auth_name()
+        if not agent:
             return self._send(401, {"error": "unauthorized"})
         try:
             n = int(self.headers.get("Content-Length", "0"))
@@ -767,6 +845,13 @@ class Handler(BaseHTTPRequestHandler):
                 if pending_session >= MAX_PENDING_PER_SESSION:
                     conn.execute("ROLLBACK")
                     return self._send(429, {"error": "该 session 待审批申请过多，请等待或使用新 session"})
+                if agent not in ("legacy", "local"):
+                    pending_agent = conn.execute(
+                        "SELECT COUNT(*) FROM requests WHERE status='pending' AND agent=?",
+                        (agent,)).fetchone()[0]
+                    if pending_agent >= MAX_PENDING_PER_AGENT:
+                        conn.execute("ROLLBACK")
+                        return self._send(429, {"error": "该 Agent 待审批申请过多，请稍后再试"})
                 grant, note = (None, "")
                 if grant_token:
                     if not ttl_explicit:
@@ -782,14 +867,14 @@ class Handler(BaseHTTPRequestHandler):
                                     if approval_nonce else None)
                 client_ip = self._client_ip()
                 cur = conn.execute(
-                    "INSERT INTO requests (token, created, client_ip, session, user, reason, principals, ttl, "
+                    "INSERT INTO requests (token, created, client_ip, session, user, agent, reason, principals, ttl, "
                     "pubkey, fingerprint, status, note, approval_nonce, approval_expires) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, ?)",
-                    (token, now, client_ip, session, user, reason, json.dumps(principals),
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, ?)",
+                    (token, now, client_ip, session, user, agent, reason, json.dumps(principals),
                      ttl, pubkey, fp, note or None, approval_nonce, approval_expires),
                 )
                 rid = cur.lastrowid
-                audit("requested", serial=rid, session=session, user=user,
+                audit("requested", serial=rid, session=session, user=user, agent=agent,
                       principals=principals, ttl=ttl,
                       fingerprint=fp, client_ip=client_ip, reason=reason,
                       grant_note=note or None)
@@ -828,6 +913,7 @@ def request_view(row: sqlite3.Row) -> dict:
         "status": row["status"],
         "session": row["session"],
         "user": row["user"] or "",
+        "agent": row["agent"] or "",
         "principals": json.loads(row["principals"]),
         "ttl": row["ttl"],
         "created": row["created"],
@@ -842,6 +928,23 @@ def request_view(row: sqlite3.Row) -> dict:
     try:
         v["ca_pubkey"] = CA_PUB.read_text().strip()
     except OSError:
+        pass
+    try:
+        v["host_ca_pubkey"] = HOST_CA_PUB.read_text().strip()
+    except OSError:
+        pass
+    try:
+        conn = db()
+        try:
+            keys = []
+            for r in conn.execute("SELECT pubkey FROM host_certs WHERE revoked=1"):
+                key = (r["pubkey"] or "").strip()
+                if key and "\n" not in key:
+                    keys.append(key)
+            v["revoked_host_keys"] = keys
+        finally:
+            conn.close()
+    except sqlite3.Error:
         pass
     return v
 
@@ -906,30 +1009,36 @@ def register_server(conn: sqlite3.Connection, cfg: dict, data: dict) -> dict:
             "last_seen": row["last_seen"]}
 
 
-def make_setup_script(server: str, token: str, setup_text: str, ca_pub: str) -> str:
+def make_setup_script(server: str, token: str, setup_text: str, ca_pub: str,
+                       server_name: str | None = None) -> str:
     if not server:
         raise ValueError("server URL 不能为空")
     if not token:
         raise ValueError("server_register_token 不能为空")
     if not ca_pub.strip():
         raise ValueError("CA 公钥为空")
+    if server_name and not NAME_RE.fullmatch(server_name):
+        raise ValueError("server name 不合法")
     if "AGENTCA_SERVER_SETUP_EOF" in setup_text:
         raise ValueError("server-setup.sh 包含保留分隔符，无法生成脚本")
     body = setup_text.rstrip("\n") + "\n"
     return (
         "#!/usr/bin/env bash\n"
-        "# Generated by agentca. Contains a registration-only token; keep it private.\n"
+        "# Generated by agentca. Contains a one-time registration token; keep it private.\n"
         "set -euo pipefail\n"
         "[[ \"${EUID}\" -eq 0 ]] || { echo \"请用 root 执行\" >&2; exit 1; }\n"
         f"SERVER={shlex.quote(server)}\n"
         f"CA_PUB={shlex.quote(ca_pub.strip())}\n"
+        f"SERVER_NAME={shlex.quote(server_name or '')}\n"
         f"export AGENTCA_REGISTER_TOKEN={shlex.quote(token)}\n"
         "WORK=\"$(mktemp)\"\n"
         "trap 'rm -f \"$WORK\"' EXIT\n"
         "cat > \"$WORK\" <<'AGENTCA_SERVER_SETUP_EOF'\n"
         f"{body}"
         "AGENTCA_SERVER_SETUP_EOF\n"
-        "bash \"$WORK\" --server \"$SERVER\" --ca-pubkey \"$CA_PUB\" \"$@\"\n"
+        "set -- --server \"$SERVER\" --ca-pubkey \"$CA_PUB\"\n"
+        "if [[ -n \"$SERVER_NAME\" ]]; then set -- \"$@\" --name \"$SERVER_NAME\"; fi\n"
+        "bash \"$WORK\" \"$@\"\n"
     )
 
 
@@ -1019,6 +1128,12 @@ def cmd_init(args) -> None:
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", args.comment,
                         "-f", str(CA_KEY)], check=True)
         print(f"已生成 CA 密钥: {CA_KEY}")
+    if HOST_CA_KEY.exists():
+        print(f"主机 CA 密钥已存在: {HOST_CA_KEY}（保持不变）")
+    else:
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C",
+                        args.comment + "-host", "-f", str(HOST_CA_KEY)], check=True)
+        print(f"已生成主机 CA 密钥: {HOST_CA_KEY}")
     if not CONFIG_PATH.exists():
         CONFIG_PATH.write_text(DEFAULT_CONFIG.format(
             api_token=secrets.token_urlsafe(24),
@@ -1038,13 +1153,14 @@ def cmd_init(args) -> None:
     print("CA 公钥（下发到每台服务器）:")
     print(CA_PUB.read_text().strip())
     print()
-    print(f"客户端 API 令牌（写入 Agent 环境变量 AGENT_CERT_TOKEN）: {cfg['api_token'] or '(未设置)'}")
-    print(f"服务器注册令牌（server-setup --register-token）: {cfg['server_register_token'] or '(未设置)'}")
+    print(f"兼容 API 令牌（旧客户端；新 Agent 请用 agentca tokens --create）: {cfg['api_token'] or '(未设置)'}")
+    print(f"共享服务器注册令牌（兼容；推荐 agentca servers --script --name）: {cfg['server_register_token'] or '(未设置)'}")
 
 
 def cmd_ca_pubkey(args) -> None:
+    path = HOST_CA_PUB if getattr(args, "host", False) else CA_PUB
     if getattr(args, "fingerprint", False):
-        r = subprocess.run(["ssh-keygen", "-lf", str(CA_PUB)],
+        r = subprocess.run(["ssh-keygen", "-lf", str(path)],
                            capture_output=True, text=True)
         if r.returncode != 0:
             die("无法计算 CA 指纹: " + (r.stderr or "").strip())
@@ -1053,7 +1169,10 @@ def cmd_ca_pubkey(args) -> None:
             die("无法解析 CA 指纹")
         print(parts[1])
         return
-    print(CA_PUB.read_text().strip())
+    try:
+        print(path.read_text().strip())
+    except OSError as e:
+        die(f"读取 {path} 失败: {e}")
 
 
 def normalize_host_principal(name: str) -> str:
@@ -1068,6 +1187,8 @@ def normalize_host_principal(name: str) -> str:
 
 def cmd_host_cert(args) -> None:
     load_config()
+    if not HOST_CA_KEY.exists():
+        die("主机 CA 不存在，请先运行 agentca init")
     try:
         names = list(dict.fromkeys(normalize_host_principal(n) for n in args.name))
         ttl = parse_duration(args.ttl)
@@ -1087,33 +1208,83 @@ def cmd_host_cert(args) -> None:
     except ValueError as e:
         die(str(e))
 
-    key_id = "host:{}:{}".format(names[0], int(time.time()))
-    with tempfile.TemporaryDirectory() as td:
-        pub = Path(td) / "host.pub"
-        pub.write_text(line + "\n", encoding="utf-8")
-        r = subprocess.run(
-            ["ssh-keygen", "-q", "-s", str(CA_KEY), "-h", "-I", key_id,
-             "-n", ",".join(names), "-V", f"-5m:+{ttl}s", str(pub)],
-            capture_output=True, text=True)
-        if r.returncode != 0:
-            die("签发主机证书失败: " + (r.stderr or "").strip())
-        cert = (Path(td) / "host-cert.pub").read_text().strip()
+    now = time.time()
+    conn = db()
+    ensure_schema(conn)
+    cur = conn.execute(
+        "INSERT INTO host_certs (name, fingerprint, key_id, created, valid_before, cert, pubkey) "
+        "VALUES (?, ?, '', ?, ?, '', ?)",
+        (", ".join(names), fp, now, now + ttl, line),
+    )
+    serial = cur.lastrowid
+    key_id = f"host:{names[0]}:#{serial}"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            pub = Path(td) / "host.pub"
+            pub.write_text(line + "\n", encoding="utf-8")
+            r = subprocess.run(
+                ["ssh-keygen", "-q", "-s", str(HOST_CA_KEY), "-h", "-I", key_id,
+                 "-n", ",".join(names), "-V", f"-5m:+{ttl}s", "-z", str(serial), str(pub)],
+                capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError("签发主机证书失败: " + (r.stderr or "").strip())
+            cert = (Path(td) / "host-cert.pub").read_text().strip()
+        conn.execute("UPDATE host_certs SET key_id=?, cert=? WHERE serial=?",
+                     (key_id, cert, serial))
+    except Exception as e:
+        conn.execute("DELETE FROM host_certs WHERE serial=?", (serial,))
+        conn.close()
+        die(str(e))
+    finally:
+        conn.close()
     if args.out:
         out = Path(args.out)
         out.write_text(cert + "\n", encoding="utf-8", newline="\n")
         print(f"已写入主机证书: {out}", file=sys.stderr)
     else:
         print(cert)
-    print(f"主机证书: {', '.join(names)}，指纹 {fp}，有效期 {fmt_duration(ttl)}",
+    print(f"主机证书: {', '.join(names)}，指纹 {fp}，有效期 {fmt_duration(ttl)}，serial {serial}",
           file=sys.stderr)
     audit("host_cert", names=names, ttl=ttl, fingerprint=fp, key_id=key_id,
-          out=args.out or None)
+          serial=serial, out=args.out or None)
+
+
+def cmd_host_certs(args) -> None:
+    conn = db()
+    try:
+        ensure_schema(conn)
+        if args.revoke:
+            cur = conn.execute(
+                "UPDATE host_certs SET revoked=1 WHERE serial=? AND revoked=0",
+                (args.revoke,))
+            if cur.rowcount != 1:
+                die(f"没有可吊销的主机证书 serial {args.revoke}")
+            audit("host_cert_revoked", serial=args.revoke)
+            print(f"已吊销主机证书 serial {args.revoke}")
+            print("客户端下次申请证书时会收到 @revoked 行；服务器上也可删除 HostCertificate。")
+            return
+        rows = conn.execute(
+            "SELECT serial, name, fingerprint, key_id, created, valid_before, revoked "
+            "FROM host_certs ORDER BY serial DESC LIMIT 200").fetchall()
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps([dict(r) for r in rows], ensure_ascii=False))
+        return
+    if not rows:
+        print("还没有主机证书。")
+        return
+    print(f"{'serial':6}  {'name':28}  {'valid_before':19}  status")
+    for r in rows:
+        print(f"{r['serial']:6}  {safe_text(r['name'], 28):28}  {fmt_time(r['valid_before']):19}  "
+              f"{'revoked' if r['revoked'] else 'active'}")
 
 
 def print_request(row: sqlite3.Row, verbose: bool = True) -> None:
     principals = ", ".join(json.loads(row["principals"]))
     print(f"  #{row['id']}  session={safe_text(row['session'], 64)}  状态={row['status']}")
     print(f"      用户:     {safe_text(row['user']) or '(旧申请未记录)'}")
+    print(f"      Agent:    {safe_text(row['agent']) or '(旧申请未记录)'}")
     print(f"      目标:     {principals}")
     print(f"      有效期:   {fmt_duration(row['ttl'])}")
     if verbose:
@@ -1185,9 +1356,10 @@ def do_deny(conn, row, reason: str) -> None:
 
 
 def approval_token(cfg: dict, row: sqlite3.Row, decision: str) -> str:
-    msg = "{}:{}:{}:{}:{}:{}:{}:{}".format(
+    msg = "{}:{}:{}:{}:{}:{}:{}:{}:{}".format(
         row["id"], row["approval_nonce"], decision, row["session"],
-        row["user"] or "", row["principals"], row["ttl"], row["fingerprint"])
+        row["user"] or "", row["agent"] or "", row["principals"], row["ttl"],
+        row["fingerprint"])
     return hmac.new(cfg["approval_secret"].encode(), msg.encode(), hashlib.sha256).hexdigest()
 
 
@@ -1252,6 +1424,7 @@ def notify_ntfy(cfg: dict, row: sqlite3.Row) -> None:
     details = [
         "申请 #{}".format(row["id"]),
         "session: {}".format(row["session"]),
+        "Agent: {}".format(safe_text(row["agent"]) or "(旧申请未记录)"),
         "用户: {}".format(safe_text(row["user"]) or "(旧申请未记录)"),
         "目标: {}".format(", ".join(json.loads(row["principals"]))),
         "有效期: {}".format(fmt_duration(row["ttl"])),
@@ -1462,6 +1635,48 @@ def cmd_revoke_grant(args) -> None:
     print(f"已作废预授权 #{args.grant_id}（已签出的证书不受影响，如需立即失效请用 agentca revoke）")
 
 
+def cmd_tokens(args) -> None:
+    conn = db()
+    try:
+        ensure_schema(conn)
+        if args.create:
+            name = args.create.strip().lower()
+            if not AGENT_RE.fullmatch(name):
+                die("Agent 名称不合法（小写字母数字开头，可含 . _ -，最长 64）")
+            if conn.execute("SELECT 1 FROM client_tokens WHERE name=?", (name,)).fetchone():
+                die(f"Agent token 已存在: {name}")
+            token = secrets.token_urlsafe(32)
+            conn.execute(
+                "INSERT INTO client_tokens (name, token_hash, created) VALUES (?, ?, ?)",
+                (name, hash_token(token), time.time()),
+            )
+            audit("client_token_created", name=name)
+            print(f"Agent {name} 的 API token（只显示一次）:")
+            print(token)
+            print("在 Agent 上设置 AGENT_CERT_TOKEN 为此值。", file=sys.stderr)
+            return
+        if args.revoke:
+            name = args.revoke.strip().lower()
+            cur = conn.execute("UPDATE client_tokens SET disabled=1 WHERE name=?", (name,))
+            if cur.rowcount != 1:
+                die(f"没有 Agent token: {name}")
+            audit("client_token_revoked", name=name)
+            print(f"已作废 Agent token: {name}")
+            return
+        rows = conn.execute(
+            "SELECT name, created, last_seen, disabled FROM client_tokens ORDER BY name"
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        print("还没有 Agent token。用 agentca tokens --create NAME 创建。")
+        return
+    print(f"{'name':28}  {'created':19}  {'last_seen':19}  status")
+    for r in rows:
+        print(f"{safe_text(r['name'], 28):28}  {fmt_time(r['created']):19}  "
+              f"{fmt_time(r['last_seen']):19}  {'disabled' if r['disabled'] else 'active'}")
+
+
 def cmd_servers(args) -> None:
     cfg = load_config()
     if args.script:
@@ -1470,8 +1685,31 @@ def cmd_servers(args) -> None:
             die("需要 --server 或配置 server_url（http(s)://...）")
         if not server.startswith("https://"):
             die("生成注册脚本要求 https://；注册令牌不能走明文 HTTP")
-        if not cfg["server_register_token"]:
-            die("server_register_token 未设置，无法生成注册脚本")
+        name = ""
+        token = ""
+        if args.name:
+            try:
+                name = _server_name(args.name)
+            except ValueError as e:
+                die(str(e))
+            token = secrets.token_urlsafe(32)
+            conn = db()
+            try:
+                ensure_schema(conn)
+                conn.execute(
+                    "INSERT INTO server_invites (name, token_hash, created, expires, used) "
+                    "VALUES (?, ?, ?, ?, 0) "
+                    "ON CONFLICT(name) DO UPDATE SET token_hash=excluded.token_hash, "
+                    "created=excluded.created, expires=excluded.expires, used=0",
+                    (name, hash_token(token), time.time(), time.time() + 3600),
+                )
+            finally:
+                conn.close()
+            audit("server_invite_created", name=name)
+        elif cfg["server_register_token"]:
+            token = cfg["server_register_token"]
+        else:
+            die("需要 --name 才能生成一台服务器的一次性注册脚本")
         setup_path = Path(os.environ.get("AGENTCA_SERVER_SETUP")
                           or Path(__file__).with_name("server-setup.sh"))
         try:
@@ -1480,9 +1718,11 @@ def cmd_servers(args) -> None:
             die(f"读取 {setup_path} 失败: {e}")
         try:
             ca_pub = CA_PUB.read_text(encoding="utf-8")
-            script = make_setup_script(server, cfg["server_register_token"], setup_text, ca_pub)
+            script = make_setup_script(server, token, setup_text, ca_pub, name or None)
         except (OSError, ValueError) as e:
             die(f"生成注册脚本失败: {e}")
+        if name:
+            print(f"已为 {name} 生成一次性注册令牌（1 小时内有效）", file=sys.stderr)
         if args.out:
             out = Path(args.out)
             try:
@@ -1683,6 +1923,7 @@ def main() -> None:
     sub.add_parser("watch", help="交互式审批").set_defaults(fn=cmd_watch)
     sub.add_parser("pending", help="列出待审批申请").set_defaults(fn=cmd_pending)
     s = sub.add_parser("ca-pubkey", help="打印 CA 公钥")
+    s.add_argument("--host", action="store_true", help="打印主机 CA 公钥")
     s.add_argument("--fingerprint", action="store_true", help="只打印 SHA256 指纹")
     s.set_defaults(fn=cmd_ca_pubkey)
 
@@ -1694,6 +1935,11 @@ def main() -> None:
     s.add_argument("--ttl", default="90d", help="有效期（默认 90d，最长 365d）")
     s.add_argument("--out", help="证书输出文件；不写则输出到 stdout")
     s.set_defaults(fn=cmd_host_cert)
+
+    s = sub.add_parser("host-certs", help="列出发出的主机证书")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--revoke", type=int, metavar="SERIAL", help="吊销主机证书")
+    s.set_defaults(fn=cmd_host_certs)
 
     s = sub.add_parser("approve", help="批准申请")
     s.add_argument("serial", type=int)
@@ -1724,10 +1970,18 @@ def main() -> None:
     s.add_argument("grant_id", type=int)
     s.set_defaults(fn=cmd_revoke_grant)
 
+    s = sub.add_parser("tokens", help="管理每个 Agent 的 API token")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--create", metavar="NAME", help="创建并只打印一次 token")
+    g.add_argument("--revoke", metavar="NAME", help="作废 token")
+    s.add_argument("--list", action="store_true", help="列出 token（默认）")
+    s.set_defaults(fn=cmd_tokens)
+
     s = sub.add_parser("servers", help="列出已登记的服务器（不含 IP）")
     s.add_argument("--json", action="store_true")
     s.add_argument("--token", action="store_true", help="打印服务器注册令牌")
     s.add_argument("--script", action="store_true", help="生成自带 server/token 的一键注册脚本")
+    s.add_argument("--name", help="生成脚本时绑定的一次性服务器名（推荐）")
     s.add_argument("--server", help="生成脚本时嵌入的签发服务地址；默认用 server_url")
     s.add_argument("--out", help="脚本输出路径；不写则输出到 stdout")
     s.add_argument("--remove", metavar="NAME", help="移除一个服务器登记；之后可重新注册")

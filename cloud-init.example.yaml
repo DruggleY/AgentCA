@@ -1,9 +1,10 @@
 #cloud-config
 # 新服务器开机即信任 agentca 证书。
-# 把 --server 换成签发服务的 HTTPS 地址，按需修改用户名和分组。
-# --ca-fingerprint 取 `agentca ca-pubkey --fingerprint`；--register-token 取
-# `agentca servers --token`。只想配 CA、不登记清单时删掉 register-token 行。
-# 主机名取自实例的 hostname；也可以把 --name 写死。
+# 推荐：在签发机执行
+#   agentca servers --script --name web-01 --out register-web-01.sh
+# 把生成的一次性脚本写入新服务器执行；它已绑定服务器名、内置令牌，1 小时内有效。
+# 下面的手工方式仍可用共享注册令牌，仅作为兼容/兜底。
+# --ca-fingerprint 取 `agentca ca-pubkey --fingerprint`。
 
 write_files:
   - path: /root/agentca-server-setup.sh

@@ -17,11 +17,11 @@ Agent ◀────────── 短期证书（只含批准的服务器�
 ```
 
 - **服务器端低维护**：服务器只配置一次"信任这个 CA"，之后新 session 不需要改服务器文件；
-  但 host certificate 到期需重签，KRL 仍需分发。
+  但 host certificate 到期需重签，吊销信息通过 session `known_hosts` 的 `@revoked` 分发。
 - **范围由服务器强制**：证书里写的是 `host-web-01:deploy`，就只能以 deploy 登 web-01，Agent 改不了。
 - **自动过期**：默认 2 小时，到期即失效，不需要清理。
 - **台账**：每张证书对应哪个 session、谁批准、能登哪些机器、何时过期，都有记录；
-  服务器 sshd 日志也会记下证书 ID（如 `agent:deploy:sess-a:#1`），两边能对上。
+  服务器 sshd 日志也会记下证书 ID（如 `agent:agent-a:deploy:sess-a:#1`），两边能对上。
 
 ## 文件
 
@@ -49,6 +49,7 @@ Windows 上 `agent-cert ssh` 会等待 ssh 子进程并透传退出码和输出�
 2. Agent 运行的用户**不能** sudo 成 `agentca`，也不能有免密 sudo。
 3. 更稳妥的做法是把签发服务放在另一台机器上，Agent 通过网络申请（见下文"远程访问"）。
 4. 证书只管"Agent 拿到了什么"。如果 Agent 和你用同一个系统用户运行，它仍然能直接用你自己 `~/.ssh` 里的私钥登录服务器。要彻底收口，就让 Agent 跑在单独的用户、容器或机器里。
+5. 当前版本选择**低维护方案**：CA 私钥是 `0600` 文件，没有口令、没有 ssh-agent/HSM 依赖。安全边界靠专用用户、隔离机器、全盘加密和最小权限。若要求更高，再升级到硬件/HSM；普通个人环境不值得为此增加日常运维。
 
 ---
 
@@ -68,8 +69,13 @@ alias agentca='sudo -u agentca env AGENTCA_HOME=/var/lib/agentca /opt/agentca/ag
 agentca init
 ```
 
-`init` 会输出三样东西：**CA 公钥**（下发到服务器）、**API 令牌**（交给 Agent 环境）
-和 **服务器注册令牌**（交给 `server-setup.sh --register-token`）。
+`init` 会输出 **CA 公钥**（下发到服务器）、兼容用的 **API 令牌**、共享 **服务器注册令牌**，
+并自动生成独立的 **host CA**。日常给每个 Agent 创建独立 token：
+
+```bash
+agentca tokens --create agent-a
+```
+
 配置文件位于 `/var/lib/agentca/config.toml`，可调整默认/最长有效期、服务器清单、通知命令等。
 
 ### 2. 启动签发服务
@@ -162,10 +168,23 @@ Linux/macOS 把 `agent-cert` 放到 PATH 里；Windows 没有扩展名的 Python
 
 ```bash
 export AGENT_CERT_SERVER=http://127.0.0.1:8740   # 签发服务地址
-export AGENT_CERT_TOKEN=...                        # init 输出的 API 令牌
 
-# 可选：固定主机证书 CA（不设置则使用签发服务返回的 CA 公钥）
-# export AGENT_CERT_HOST_CA=/path/to/ca.pub
+# 每个 Agent 一个 token（在签发机上执行一次，token 只显示一次）
+# agentca tokens --create agent-a
+export AGENT_CERT_TOKEN=...                        # 该 Agent 的 token
+
+# 可选：固定主机证书 CA（不设置则使用签发服务返回的 host_ca_pubkey）
+# export AGENT_CERT_HOST_CA=/path/to/host_ca.pub
+```
+
+旧的 `config.toml` 里的 `api_token` 仍可作为兼容/管理员 token；日常应给每个 Agent
+发独立 token，这样待审批列表、证书 Key ID 和审计里都能看到是哪个 Agent。Agent 名称
+不能伪造其他 Agent 的 token；旧共享 token 只建议用于临时迁移。
+
+```bash
+agentca tokens                  # 列出
+agentca tokens --create agent-a # 只打印一次
+agentca tokens --revoke agent-a
 ```
 
 ### 5. Agent Skill（推荐）
@@ -348,7 +367,7 @@ AGENT_CERT_GRANT=agt_xxx agent-cert request --session sess-b --host web-01 --use
 1. 在服务器上跑 `server-setup.sh`。脚本会打印未签的 host 公钥，例如
    `/etc/ssh/ssh_host_ed25519_key.pub`。把这个 `.pub` 文件拷到签发机。
 
-2. 在签发机签主机证书：
+2. 在签发机签主机证书（`init` 已自动创建独立的主机 CA，不需要额外初始化）：
 
 ```bash
 agentca host-cert \
@@ -388,14 +407,17 @@ ssh_config:  UserKnownHostsFile <session>/known_hosts [~/.ssh/known_hosts]
 
 注意：
 
-- host certificate 和用户证书使用同一个 CA。**主机证书的 principal 必须匹配客户端连接
-  的主机名/IP**；用别名或 FQDN 时，签发时把对应名字加进 `host-cert --name`。
+- 主机证书使用**独立的 host CA**，与用户证书 CA 分开。`init` 自动生成
+  `/var/lib/agentca/host_ca` 和 `host_ca.pub`；`host-cert` 只用 host CA。
+- **主机证书的 principal 必须匹配客户端连接的主机名/IP**；用别名或 FQDN 时，
+  签发时把对应名字加进 `host-cert --name`。
 - `server-setup.sh` 的 `--name web-01` 同时决定用户证书 principal 的前缀 `host-web-01:<user>`；不要让
   主机证书的 FQDN 反过来改掉它。`host-cert --name` 是独立的，可以同时签
   `web-01`、`web-01.example.com` 和 IP。
-- 主机证书默认 90 天，记得续签；过期会表现为 `Host key verification failed`。
-- 客户端目前没有为 host certificate 分发 KRL；host key 泄露时轮换 host key 并重签，
-  或轮换 CA。不要把 host 私钥放进镜像/备份的公共位置。
+- 主机证书默认 90 天，过期会表现为 `Host key verification failed`。台账里能看到 serial：
+  `agentca host-certs`；需要立即吊销时：
+  `agentca host-certs --revoke <serial>`。Agent 下次申请证书时会收到 `@revoked` 行。
+- 不要把 host 私钥放进镜像/备份的公共位置。
 - 服务器如果有多个 host key（ed25519/RSA/ECDSA），建议都签；只签一个时 sshd 可能
   协商到未签的 key。`server-setup.sh` 会提示哪些还没签。
 - 已有 session 需要重新 `agent-cert request` 一次，才会生成带 `@cert-authority` 的
@@ -404,8 +426,10 @@ ssh_config:  UserKnownHostsFile <session>/known_hosts [~/.ssh/known_hosts]
   删掉旧条目，或让 Agent 只用 session 的 `known_hosts`。
 - CA 轮换后，已有 host certificate 需要用新 CA 重签；客户端换用新 CA 后旧 host cert
   会失效。
-- `AGENT_CERT_HOST_CA` 可以固定 CA 公钥（文件或内容），避免依赖签发服务响应里的 CA；
-  不设置时使用响应里的 `ca_pubkey`。
+- `AGENT_CERT_HOST_CA` 可以固定 **host CA** 公钥（文件或内容），避免依赖签发服务响应；
+  不设置时使用响应里的 `host_ca_pubkey`。`agentca ca-pubkey --host` 可打印它。
+- 用户 CA 和 host CA 可以独立轮换；轮换 host CA 只影响 host certificate，不需要重签
+  用户证书。旧的 `ca_pubkey` 不再用于主机校验。
 
 ### servers 清单
 
@@ -416,12 +440,11 @@ ssh_config:  UserKnownHostsFile <session>/known_hosts [~/.ssh/known_hosts]
 ```bash
 agentca servers                 # 名字、分组、用户、最后登记时间
 agentca servers --json
-agentca servers --token         # 打印 server-setup 用的注册令牌
-agentca servers --remove web-01 # 移除登记；之后可由 server-setup 重新注册
+agentca servers --remove web-01 # 移除登记；之后可重新注册
 ```
 
-重复注册只更新 `last_seen`，不会用共享注册令牌改写已有 `groups/users`；要更新策略先
-`--remove`，再在服务器上重跑 `server-setup.sh`。
+推荐用下面的一次性注册脚本；`agentca servers --token` 仍保留共享令牌，仅用于兼容/手工
+迁移，日常不要再把同一个令牌发给多台服务器。
 
 Agent 侧：
 
@@ -430,7 +453,34 @@ agent-cert servers
 agent-cert servers --json
 ```
 
-目标服务器注册时带上注册令牌：
+### 一键注册脚本（推荐）
+
+签发机把 **server URL + 一次性服务器令牌 + 当前 `server-setup.sh`** 打包成一个脚本。
+一条命令生成一台服务器的脚本：
+
+```bash
+agentca servers --script --name web-01 --out /var/lib/agentca/register-web-01.sh
+# server_url 可以写在 config.toml，也可以用 --server 临时指定
+```
+
+这个令牌：
+
+- 绑定 `name=web-01`
+- 1 小时内有效
+- 成功注册一次后立即失效
+- 不能拿去注册别的服务器名
+
+把脚本拷到新服务器，root 执行：
+
+```bash
+chmod 700 register-web-01.sh
+./register-web-01.sh --user deploy --create-user --group web
+```
+
+**不需要再传 `--name`**：脚本已经绑定 `web-01`。注册只提交 name/groups/users，
+不提交 IP。需要重新注册或改策略时，重新生成一个脚本即可。
+
+旧的手工方式仍可用共享 `server_register_token`：
 
 ```bash
 sudo bash server-setup.sh \
@@ -440,30 +490,6 @@ sudo bash server-setup.sh \
   --user deploy --create-user \
   --name web-01 --group web
 ```
-
-注册令牌来自 `agentca servers --token`；也可放在 `AGENTCA_REGISTER_TOKEN` 环境变量里，
-避免出现在 shell 历史中。`server-setup.sh` 调 curl/wget 时仍会把令牌放进 HTTP 请求，
-请在 root-only 机器上运行，并限制令牌用途。重复执行会更新分组、用户和 `last_seen`。
-
-### 一键注册脚本
-
-签发机可以把 **server URL + 注册令牌 + 当前 `server-setup.sh`** 打包成一个脚本：
-
-```bash
-# server_url 可以写在 config.toml，也可以用 --server 临时指定
-agentca servers --script --out /var/lib/agentca/register-agentca.sh
-# 或：agentca servers --script --server https://cca.example.com --out /var/lib/agentca/register-agentca.sh
-```
-
-把这个脚本拷到新服务器，root 执行：
-
-```bash
-chmod 700 register-agentca.sh
-./register-agentca.sh --user deploy --create-user --name web-01 --group web
-```
-
-脚本会自动使用内置的 server 和注册令牌，不需要再记参数；注册只提交 name/groups/users，
-不提交 IP。
 
 生成脚本要求 `server-setup.sh` 与 `agentca.py` 同目录（当前默认
 `/opt/agentca/server-setup.sh`），也可以用 `AGENTCA_SERVER_SETUP=/path/to/server-setup.sh`
@@ -486,7 +512,7 @@ agentca log --json             # 导出（包含 client_ip）
 
 ```bash
 grep 'ID agent:' /var/log/auth.log
-# Accepted publickey for deploy ... ED25519-CERT ... ID agent:deploy:sess-a:#12 (serial 12) ...
+# Accepted publickey for deploy ... ED25519-CERT ... ID agent:agent-a:deploy:sess-a:#12 (serial 12) ...
 ```
 
 ### 紧急吊销
@@ -532,8 +558,9 @@ agent-cert clean         # 清理已过期的 session；有效证书和等待审
 Agent 不在签发机上时，二选一：
 
 - **SSH 隧道（推荐，最简单）**：`ssh -N -L 8740:127.0.0.1:8740 signer-host`，Agent 仍访问 `http://127.0.0.1:8740`。
-- **HTTPS**：在 `config.toml` 里设置 `listen = "0.0.0.0:8740"`、`tls_cert`、`tls_key`，并保留 `api_token`。
-  如果使用自签证书，Agent 侧设置 `AGENT_CERT_CACERT=/path/to/ca.crt`。
+- **HTTPS**：在 `config.toml` 里设置 `listen = "0.0.0.0:8740"`、`tls_cert`、`tls_key`，并给每个 Agent
+  创建独立 token（`agentca tokens --create NAME`）。如果使用自签证书，Agent 侧设置
+  `AGENT_CERT_CACERT=/path/to/ca.crt`。
 
 ---
 

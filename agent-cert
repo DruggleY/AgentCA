@@ -11,13 +11,13 @@ agent-cert —— Agent 侧的证书申请工具（只依赖 Python 3.8+ 标准�
 
 环境变量:
   AGENT_CERT_SERVER   签发服务地址，默认 http://127.0.0.1:8740
-  AGENT_CERT_TOKEN    签发服务 API 令牌（如服务端配置了 api_token）
+  AGENT_CERT_TOKEN    签发服务 API 令牌（每 Agent 独立创建）
   AGENT_CERT_GRANT    预授权令牌（有则在范围内自动签发，无需等人工审批）
   AGENT_CERT_SESSION  默认 session 名
   AGENT_CERT_DIR      本地密钥目录，默认 ~/.agent-cert
   AGENT_CERT_CACERT   签发服务使用自签 TLS 证书时，指定其 CA 文件
   AGENT_CERT_HOST_CA  可选：固定主机证书 CA 公钥（文件或公钥内容）；
-                      不设置则使用签发服务返回的 CA 公钥
+                      不设置则使用签发服务返回的 host CA 公钥
 
 私钥只在本机生成、只保存在本机，从不发送给签发服务。
 """
@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SERVER = os.environ.get("AGENT_CERT_SERVER", "http://127.0.0.1:8740").rstrip("/")
 API_TOKEN = os.environ.get("AGENT_CERT_TOKEN", "")
 BASE_DIR = Path(os.environ.get("AGENT_CERT_DIR", Path.home() / ".agent-cert")).expanduser()
@@ -224,9 +224,12 @@ def cmd_request(a):
         if resp["status"] != "approved":
             die("申请 #{} 状态为 {}".format(resp["serial"], resp["status"]), 4)
 
-        host_ca = env_host_ca or str(resp.get("ca_pubkey", "")).strip()
+        host_ca = env_host_ca or str(resp.get("host_ca_pubkey", "")).strip()
         if host_ca and not valid_ca_pubkey(host_ca):
-            die("签发服务返回的 CA 公钥不合法")
+            die("签发服务返回的主机 CA 公钥不合法")
+        revoked_host_keys = [str(k).strip() for k in (resp.get("revoked_host_keys") or [])]
+        if any(not valid_ca_pubkey(k) for k in revoked_host_keys):
+            die("签发服务返回的主机吊销公钥不合法")
 
         tmp_cert.write_text(resp["cert"] + "\n")
         meta = {
@@ -257,7 +260,7 @@ def cmd_request(a):
                         pass
             die("更新本地证书失败: {}".format(e))
 
-        write_ssh_config(d, key, a.user, host_ca)
+        write_ssh_config(d, key, a.user, host_ca, revoked_host_keys)
 
         approved_by = str(resp.get("approved_by", ""))
         method = ("预授权自动签发" if approved_by.startswith("grant")
@@ -283,7 +286,7 @@ def ssh_conf_quote(p):
     return '"' + str(p).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def write_ssh_config(d, key, user, host_ca=""):
+def write_ssh_config(d, key, user, host_ca="", revoked_host_keys=None):
     lines = [
         "# 由 agent-cert 生成，仅用于本 session",
         "Host *",
@@ -314,7 +317,9 @@ def write_ssh_config(d, key, user, host_ca=""):
         lines.append("Include {}".format(ssh_conf_quote(user_cfg)))
     (d / "ssh_config").write_text("\n".join(lines) + "\n")
     if host_ca:
-        (d / "known_hosts").write_text("@cert-authority * {}\n".format(host_ca))
+        known_lines = ["@revoked * {}".format(k) for k in (revoked_host_keys or [])]
+        known_lines.append("@cert-authority * {}".format(host_ca))
+        (d / "known_hosts").write_text("\n".join(known_lines) + "\n")
         os.chmod(d / "known_hosts", 0o600)
 
 

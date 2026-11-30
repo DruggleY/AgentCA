@@ -163,8 +163,17 @@ class TestSetupScript(unittest.TestCase):
         self.assertIn("CA_PUB='ssh-ed25519 AAAATEST agentca'", script)
         self.assertIn("AGENTCA_REGISTER_TOKEN=tok_123", script)
         self.assertIn("echo setup", script)
-        self.assertIn('bash "$WORK" --server "$SERVER" --ca-pubkey "$CA_PUB" "$@"', script)
+        self.assertIn('bash "$WORK" "$@"', script)
+        self.assertNotIn('"$@" "$@"', script)
+        self.assertIn("SERVER_NAME=''", script)
         self.assertNotIn("\r", script)
+
+    def test_generated_script_binds_server_name(self):
+        script = agentca.make_setup_script(
+            "https://cca.example.com", "tok", "echo ok\n", "ssh-ed25519 AAAATEST agentca", "web-1")
+        self.assertIn("SERVER_NAME=web-1", script)
+        self.assertIn("--name \"$SERVER_NAME\"", script)
+        self.assertIn('bash "$WORK" "$@"', script)
 
     def test_rejects_missing_values(self):
         with self.assertRaises(ValueError):
