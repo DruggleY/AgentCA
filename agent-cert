@@ -529,6 +529,11 @@ def cmd_clean(a):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, OSError):
+            pass
     p = argparse.ArgumentParser(prog="agent-cert", description="向 agentca 申请短期 SSH 证书")
     p.add_argument("--version", action="version", version=VERSION)
     sub = p.add_subparsers(dest="cmd")

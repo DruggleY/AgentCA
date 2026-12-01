@@ -1932,6 +1932,11 @@ def cmd_revoke(args) -> None:
 # --------------------------------------------------------------------------- #
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, OSError):
+            pass
     p = argparse.ArgumentParser(prog="agentca", description="AI Agent 短期 SSH 证书签发服务")
     p.add_argument("--version", action="version", version=VERSION)
     sub = p.add_subparsers(dest="cmd", required=True)
