@@ -21,6 +21,10 @@ description: >
 如果目标服务器不由 agentca 管理，不要使用本 skill。用户只给了主机名、没给登录
 用户时，先问清楚用哪个 Unix 用户，不要猜。
 
+`agent-cert` 不在 PATH 时（Windows/Git Bash 很常见），用 `python agent-cert`，
+不要猜安装路径。操作者给了签发服务 URL、但 `AGENT_CERT_SERVER` 未设置时，在命令前
+显式设置该变量；不要扫描网络或尝试随机地址。
+
 ## 先确认目标地址
 
 证书里的主机名和实际 SSH 地址是两回事：
@@ -42,6 +46,16 @@ agent-cert servers
 如果直接用 IP 连接，主机证书的 principal 必须包含该 IP（或 IP 已在 `known_hosts` 里）；
 用别名时，主机证书必须签别名后面的 `HostName`/IP，或设置 `HostKeyAlias`。不要为了绕过
 host key 校验而关闭 `StrictHostKeyChecking` 或删除 `known_hosts`。
+
+证书里的名字只用于 principal，实际 SSH 地址可以不同。例如目标名没有 DNS、但 IP
+已知且在 `known_hosts` 里：
+
+```bash
+agent-cert request --host web-01 --user deploy --ttl 10m --reason "..."
+agent-cert ssh --session web-01 -- deploy@203.0.113.5 'id; hostname'
+```
+
+先确认 IP 的 host key 已在 `known_hosts`；不要在连接时临时关闭校验。
 
 ## 硬规则
 
@@ -94,6 +108,7 @@ session 用于不相关的任务。
 - 单主机申请可以省略 `--session`，默认使用主机名；
 - 本地只有一个 session 时，`agent-cert ssh` / `config` 也可以省略 `--session`；
 - 同一 Agent 并发多个任务时，显式传 `--session` 区分。
+- 同名 session 已过期时可以直接重新申请；它会替换过期状态，不要复用其他 session 的证书。
 
 ```bash
 # 只有并发任务才建议显式设；否则不要留下一个覆盖主机名的旧值
