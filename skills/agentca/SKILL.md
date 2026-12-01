@@ -57,6 +57,17 @@ agent-cert ssh --session web-01 -- deploy@203.0.113.5 'id; hostname'
 
 先确认 IP 的 host key 已在 `known_hosts`；不要在连接时临时关闭校验。
 
+自定义 SSH 端口时，端口加在 `agent-cert ssh` 的 `--` 之后、目标地址之前：
+
+```bash
+agent-cert ssh --session web-01 -- -p 2222 deploy@203.0.113.5 'id; hostname'
+```
+
+证书里的 host principal 不需要端口。非标准端口的主机密钥在 `known_hosts` 里是
+`[host]:2222` 形式；没有 host certificate 时，先用 `ssh-keyscan -p 2222 host`
+把该条目加入 `known_hosts`。`agent-cert config` 生成的 `ssh_config` 也可以直接配合
+`ssh -F <config> -p 2222 ...` 或 `scp -P 2222 -F <config> ...` 使用。
+
 ## 硬规则
 
 1. 不要生成永久 SSH 密钥、往服务器 `authorized_keys` 追加公钥，或修改服务器的
