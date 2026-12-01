@@ -173,9 +173,10 @@ export AGENT_CERT_SERVER=http://127.0.0.1:8740   # 签发服务地址
 # agentca tokens --create agent-a
 # 推荐写入 0600 文件，避免每个 shell 配环境变量：
 # mkdir -p ~/.agent-cert && chmod 700 ~/.agent-cert
+# printf '%s\n' 'https://cca.example.com' > ~/.agent-cert/server
 # printf '%s\n' '<token>' > ~/.agent-cert/token
 # chmod 600 ~/.agent-cert/token
-# 也兼容：export AGENT_CERT_TOKEN=...
+# 也兼容：export AGENT_CERT_SERVER=... AGENT_CERT_TOKEN=...
 
 # 可选：固定主机证书 CA（不设置则使用签发服务返回的 host_ca_pubkey）
 # export AGENT_CERT_HOST_CA=/path/to/host_ca.pub

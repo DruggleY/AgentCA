@@ -10,7 +10,8 @@ agent-cert —— Agent 侧的证书申请工具（只依赖 Python 3.8+ 标准�
   agent-cert clean                                            # 删除已过期的本地密钥和证书
 
 环境变量:
-  AGENT_CERT_SERVER   签发服务地址，默认 http://127.0.0.1:8740
+  AGENT_CERT_SERVER   签发服务地址；设置后优先于 server 文件
+  AGENT_CERT_SERVER_FILE  服务地址文件，默认 ~/.agent-cert/server
   AGENT_CERT_TOKEN    签发服务 API 令牌；设置后优先于 token 文件
   AGENT_CERT_TOKEN_FILE  token 文件，默认 ~/.agent-cert/token（0600）
   AGENT_CERT_GRANT    预授权令牌（有则在范围内自动签发，无需等人工审批）
@@ -36,11 +37,30 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.2"
-SERVER = os.environ.get("AGENT_CERT_SERVER", "http://127.0.0.1:8740").rstrip("/")
+VERSION = "0.3.3"
 BASE_DIR = Path(os.environ.get("AGENT_CERT_DIR", Path.home() / ".agent-cert")).expanduser()
+SERVER_FILE = Path(os.environ.get(
+    "AGENT_CERT_SERVER_FILE", Path.home() / ".agent-cert" / "server")).expanduser()
 TOKEN_FILE = Path(os.environ.get(
     "AGENT_CERT_TOKEN_FILE", Path.home() / ".agent-cert" / "token")).expanduser()
+
+
+def load_server():
+    server = os.environ.get("AGENT_CERT_SERVER", "").strip()
+    if server:
+        return server.rstrip("/")
+    try:
+        server = SERVER_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return "http://127.0.0.1:8740"
+    except OSError as e:
+        print("agent-cert: 读取 server 文件 {} 失败: {}".format(SERVER_FILE, e),
+              file=sys.stderr)
+        sys.exit(1)
+    return (server or "http://127.0.0.1:8740").rstrip("/")
+
+
+SERVER = load_server()
 
 
 def load_api_token():

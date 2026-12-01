@@ -97,7 +97,8 @@ agent-cert ssh --session web-01 -- -p 2222 deploy@203.0.113.5 'id; hostname'
 
 | 变量 | 含义 |
 |---|---|
-| `AGENT_CERT_SERVER` | 签发服务地址，默认 `http://127.0.0.1:8740` |
+| `AGENT_CERT_SERVER` | 签发服务地址；设置后优先于 server 文件 |
+| `AGENT_CERT_SERVER_FILE` | 服务地址文件，默认 `~/.agent-cert/server` |
 | `AGENT_CERT_TOKEN` | 签发服务 API 令牌；设置后优先于 token 文件 |
 | `AGENT_CERT_TOKEN_FILE` | token 文件，默认 `~/.agent-cert/token`（0600） |
 | `AGENT_CERT_SESSION` | 默认 session 名 |
