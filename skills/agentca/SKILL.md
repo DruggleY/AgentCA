@@ -15,15 +15,16 @@ description: >
 ## 何时使用
 
 - 任务需要 SSH 登录服务器，且 `agent-cert` 在 PATH 中；或
-- 环境中有 `AGENT_CERT_SERVER`，以及 `AGENT_CERT_TOKEN` 或 `~/.agent-cert/token`；或
+- 环境中有 `AGENT_CERT_SERVER` / `~/.agent-cert/server`，以及
+  `AGENT_CERT_TOKEN` / `~/.agent-cert/token`；或
 - 用户提到 agentca / agent-cert / 短期 SSH 证书 / 服务器登录。
 
 如果目标服务器不由 agentca 管理，不要使用本 skill。用户只给了主机名、没给登录
 用户时，先问清楚用哪个 Unix 用户，不要猜。
 
-`agent-cert` 不在 PATH 时（Windows/Git Bash 很常见），用 `python agent-cert`，
-不要猜安装路径。操作者给了签发服务 URL、但 `AGENT_CERT_SERVER` 未设置时，在命令前
-显式设置该变量；不要扫描网络或尝试随机地址。
+`agent-cert` 不在 PATH 时（Windows/Git Bash 很常见），在仓库目录用
+`python agent-cert`，不要猜安装路径。操作者给了签发服务 URL、但环境变量未设置时，
+写入 `~/.agent-cert/server` 或在命令前设置 `AGENT_CERT_SERVER`；不要扫描网络或尝试随机地址。
 
 ## 先确认目标地址
 
@@ -206,7 +207,7 @@ session。只在用户要求或本地状态明显堆积时运行，不要把它�
 
 | 现象 | 处理 |
 |---|---|
-| HTTP 401 / unauthorized | `AGENT_CERT_TOKEN` 缺失或错误；让用户检查。 |
+| HTTP 401 / unauthorized | `AGENT_CERT_TOKEN` / `~/.agent-cert/token` 缺失或错误；让用户检查。 |
 | Connection refused / timeout | 签发服务没启动或隧道没开；报告，不要猜地址。 |
 | 退出码 3：等待审批超时 | 申请仍在待审批；告诉用户，等他们就绪后重新申请。 |
 | 退出码 4：被拒绝 | 报告拒绝理由，停止；不要换方式重试。 |

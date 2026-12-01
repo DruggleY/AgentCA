@@ -2,6 +2,10 @@
 
 [中文说明](README.md)
 
+> **This English README is incomplete and may lag behind [`README.md`](README.md).**
+> Use the Chinese README as the source of truth for current per-agent tokens,
+> host CA, one-time server invites, and `~/.agent-cert/server` / `token` files.
+>
 > **Status: experimental. No independent security audit and no complete automated test suite.**
 > Use it in isolated environments first; review the signer, approval path, and server sshd
 > configuration before trusting it in production.
@@ -82,14 +86,23 @@ Principals are user-bound (`host-web-01:deploy`). After upgrading, rerun
 
 ### 3. Agent
 
+Preferred setup uses two files and no environment variables:
+
 ```bash
-export AGENT_CERT_SERVER=https://cca.example.com
-export AGENT_CERT_TOKEN=...
+# Create a per-agent token on the signer first:
+# agentca tokens --create agent-a
+mkdir -p ~/.agent-cert && chmod 700 ~/.agent-cert
+printf '%s\n' 'https://cca.example.com' > ~/.agent-cert/server
+printf '%s\n' '<token>' > ~/.agent-cert/token
+chmod 600 ~/.agent-cert/token
 
 agent-cert request --host web-01 --user deploy --reason "deploy v2.3"
 # Phone/keyboard approval; then:
 agent-cert ssh -- web-01 'hostname'
 ```
+
+`AGENT_CERT_SERVER` / `AGENT_CERT_TOKEN` still override the files when set.
+See [`README.md`](README.md) for the current host CA, invite, and revocation workflow.
 
 A single-host request can omit `--session`; the host name is used. If exactly one local session
 exists, `ssh`/`config` can also omit `--session`. Use explicit session names for concurrent tasks.

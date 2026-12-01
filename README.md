@@ -164,19 +164,24 @@ done
 ### 4. Agent 环境
 
 Linux/macOS 把 `agent-cert` 放到 PATH 里；Windows 没有扩展名的 Python 文件不能直接当命令，
-用 `python agent-cert`，或把包含 `agent-cert` 与 `agent-cert.cmd` 的目录加入 PATH。然后设置环境变量：
+用 `python agent-cert`（需要在该仓库目录下），或把包含 `agent-cert` 与 `agent-cert.cmd`
+的目录加入 PATH。客户端配置二选一：文件（推荐）或环境变量。
+
+推荐用两个文件，不需要每个 shell 配环境变量：
 
 ```bash
-export AGENT_CERT_SERVER=http://127.0.0.1:8740   # 签发服务地址
-
 # 每个 Agent 一个 token（在签发机上执行一次，token 只显示一次）
 # agentca tokens --create agent-a
-# 推荐写入 0600 文件，避免每个 shell 配环境变量：
-# mkdir -p ~/.agent-cert && chmod 700 ~/.agent-cert
-# printf '%s\n' 'https://cca.example.com' > ~/.agent-cert/server
-# printf '%s\n' '<token>' > ~/.agent-cert/token
-# chmod 600 ~/.agent-cert/token
-# 也兼容：export AGENT_CERT_SERVER=... AGENT_CERT_TOKEN=...
+mkdir -p ~/.agent-cert && chmod 700 ~/.agent-cert
+printf '%s\n' 'https://cca.example.com' > ~/.agent-cert/server
+printf '%s\n' '<token>' > ~/.agent-cert/token
+chmod 600 ~/.agent-cert/token
+
+# 只有本机 SSH 隧道时才用：
+# printf '%s\n' 'http://127.0.0.1:8740' > ~/.agent-cert/server
+
+# 也兼容环境变量；环境变量优先于文件：
+# export AGENT_CERT_SERVER=... AGENT_CERT_TOKEN=...
 
 # 可选：固定主机证书 CA（不设置则使用签发服务返回的 host_ca_pubkey）
 # export AGENT_CERT_HOST_CA=/path/to/host_ca.pub
