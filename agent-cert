@@ -36,11 +36,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 SERVER = os.environ.get("AGENT_CERT_SERVER", "http://127.0.0.1:8740").rstrip("/")
 BASE_DIR = Path(os.environ.get("AGENT_CERT_DIR", Path.home() / ".agent-cert")).expanduser()
 TOKEN_FILE = Path(os.environ.get(
-    "AGENT_CERT_TOKEN_FILE", BASE_DIR / "token")).expanduser()
+    "AGENT_CERT_TOKEN_FILE", Path.home() / ".agent-cert" / "token")).expanduser()
 
 
 def load_api_token():
